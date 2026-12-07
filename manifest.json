@@ -9,6 +9,22 @@
     "imageUrl": "https://raw.githubusercontent.com/ZL154/jellyfin-projectionist/main/docs/logo/logo.png",
     "versions": [
       {
+        "version": "1.3.1.1",
+        "changelog": "Admin preview now streams instantly and stops when you close it or leave the page. Weighted mode picks in proportion to weight. Rotation modes no longer restart from the top after a reboot. Stats show each clip's share since it was added, plus skip counts, and no longer lose recent plays on restart.",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/ZL154/jellyfin-projectionist/releases/download/v1.3.1/projectionist_1.3.1.1.zip",
+        "checksum": "446518a9168102a1c299ec96ae375bc9",
+        "timestamp": "2026-12-07T20:26:05Z"
+      },
+      {
+        "version": "1.3.1.0",
+        "changelog": "Admin preview now streams instantly and stops when you close it or leave the page. Weighted mode picks in proportion to weight. Rotation modes no longer restart from the top after a reboot. Stats show each clip's share since it was added, plus skip counts, and no longer lose recent plays on restart.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/ZL154/jellyfin-projectionist/releases/download/v1.3.1/projectionist_1.3.1.0.zip",
+        "checksum": "348f50fc90eba15912f06d079f9e7498",
+        "timestamp": "2026-12-07T20:26:05Z"
+      },
+      {
         "version": "1.3.0.1",
         "changelog": "Jellyfin 12 support (separate package). Fixes the broken web UI on Jellyfin 10.11.11+ and 12 (#7) and per-series prerolls that never played (#8). Post-rolls now play. New, opt-in: episode prerolls in native apps (Android TV, iOS, Roku). Includes the never-published v1.2.0: genre rules, per-item opt-out, skip-rate stats, coming-soon trailers, loudness check, European ratings.",
         "targetAbi": "12.0.0.0",
