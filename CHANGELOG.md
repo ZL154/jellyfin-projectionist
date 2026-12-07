@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-07
+
+### Added
+
+- **Fair-share stats.** The Stats card shows each clip's share of all
+  preroll plays since it was added to the folder, next to the even share.
+  Lifetime totals made newly added clips look starved when they weren't.
+  Plays are now also counted per day (kept for 400 days) to make this
+  possible, so the share starts filling in from this version.
+- Stats now include skip counts, average seconds before skip and skip
+  rate per clip. They were stored but the dashboard always showed 0.
+
+### Fixed
+
+- **Admin preview took ages to start and kept playing after you left.**
+  It downloaded the whole clip before playing a frame; it now streams from
+  a short-lived signed link, so it starts in about a second and seeking
+  works. Closing the preview while it was still loading used to start the
+  audio anyway, and leaving the settings page left it playing in the
+  background. It now stops on close, Esc, navigating away and Back.
+- **Weighted mode wasn't proportional.** A clip with weight 2 played about
+  94% of the time instead of 67%, and a weight of 3 or more meant the
+  others never played. Picks are now in proportion to weight.
+- Sequential and Equal Rotation started from the top of the list after
+  every Jellyfin restart, so files near the end of the list played less.
+  They now start at a random point.
+- Up to the last 15 seconds of plays before a restart weren't saved.
+- A harmless console error when leaving the settings page before the
+  validation check finished.
+
 ## [1.3.0] - 2026-10-30
 
 1.2.0 was never published to the catalog, so this is the first release

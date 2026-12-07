@@ -20,6 +20,12 @@ public sealed class StatsStore
     private readonly object _saveLock = new();
     private readonly ConcurrentDictionary<string, FileStat> _byFile = new();
     private readonly ConcurrentDictionary<Guid, long> _byUser = new();
+    // Plays per UTC day per file ("yyyy-MM-dd" -> file -> count). Lifetime
+    // totals can't say whether a clip added last month is getting its share,
+    // because older clips had months of plays before it existed and usage
+    // changes over time. Daily buckets let us compare like with like.
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> _daily = new(StringComparer.Ordinal);
+    private const int DailyRetentionDays = 400;
     private DateTime _lastFlushUtc = DateTime.MinValue;
     private bool _loaded;
 
@@ -72,7 +78,39 @@ public sealed class StatsStore
             stat.LastPlayedUtc = DateTime.UtcNow;
         }
         _byUser.AddOrUpdate(userId, 1, (_, n) => n + 1);
+        var day = _daily.GetOrAdd(DateTime.UtcNow.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            _ => new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase));
+        day.AddOrUpdate(key, 1, (_, n) => n + 1);
         TrySave();
+    }
+
+    /// <summary>Plays of one file vs all plays, counted from the later of its added date and the first tracked day.</summary>
+    public readonly record struct Share(long FilePlays, long AllPlays, DateTime? FromDate);
+
+    public Share ShareSince(string fileName, DateTime addedUtc)
+    {
+        EnsureLoaded();
+        var snapshot = _daily.ToDictionary(kv => kv.Key, kv => kv.Value.ToDictionary(x => x.Key, x => x.Value, StringComparer.OrdinalIgnoreCase), StringComparer.Ordinal);
+        return ComputeShare(snapshot, fileName, addedUtc);
+    }
+
+    internal static Share ComputeShare(IReadOnlyDictionary<string, Dictionary<string, long>> daily, string fileName, DateTime addedUtc)
+    {
+        var addedDay = addedUtc.Date;
+        long file = 0, all = 0;
+        DateTime? from = null;
+        foreach (var (dayKey, counts) in daily)
+        {
+            if (!DateTime.TryParseExact(dayKey, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var day) || day < addedDay) continue;
+            if (from is null || day < from) from = day;
+            foreach (var (name, n) in counts)
+            {
+                all += n;
+                if (string.Equals(name, fileName, StringComparison.OrdinalIgnoreCase)) file += n;
+            }
+        }
+        return new Share(file, all, from);
     }
 
     public void RecordSkip(string prerollFileName, double secondsBeforeSkip)
@@ -124,6 +162,7 @@ public sealed class StatsStore
     {
         _byFile.Clear();
         _byUser.Clear();
+        _daily.Clear();
         TrySave(force: true);
     }
 
@@ -159,6 +198,13 @@ public sealed class StatsStore
                                 };
                             }
                         }
+                        if (data.Daily is not null)
+                        {
+                            foreach (var (day, counts) in data.Daily)
+                            {
+                                _daily[day] = new ConcurrentDictionary<string, long>(counts, StringComparer.OrdinalIgnoreCase);
+                            }
+                        }
                         if (data.Users is not null)
                         {
                             foreach (var u in data.Users)
@@ -177,10 +223,25 @@ public sealed class StatsStore
         }
     }
 
+    private System.Threading.Timer? _pendingFlush;
+
     private void TrySave(bool force = false)
     {
         var now = DateTime.UtcNow;
-        if (!force && (now - _lastFlushUtc) < TimeSpan.FromSeconds(15)) return;
+        if (!force && (now - _lastFlushUtc) < TimeSpan.FromSeconds(15))
+        {
+            // Throttled: make sure it still reaches disk. Without this the
+            // last plays before a restart (up to 15 s of them) were lost.
+            lock (_saveLock)
+            {
+                _pendingFlush ??= new System.Threading.Timer(_ =>
+                {
+                    lock (_saveLock) { _pendingFlush?.Dispose(); _pendingFlush = null; }
+                    TrySave(force: true);
+                }, null, TimeSpan.FromSeconds(16), System.Threading.Timeout.InfiniteTimeSpan);
+            }
+            return;
+        }
         lock (_saveLock)
         {
             if (!force && (now - _lastFlushUtc) < TimeSpan.FromSeconds(15)) return;
@@ -199,6 +260,7 @@ public sealed class StatsStore
                         TotalSkipSeconds = kv.Value.TotalSkipSeconds,
                     }).ToList(),
                     Users = _byUser.Select(kv => new UserEntry { UserId = kv.Key, PlayCount = kv.Value }).ToList(),
+                    Daily = PrunedDaily(now),
                 };
                 using var stream = File.Create(path);
                 JsonSerializer.Serialize(stream, data, new JsonSerializerOptions { WriteIndented = true });
@@ -220,9 +282,18 @@ public sealed class StatsStore
         public double TotalSkipSeconds { get; set; }
     }
 
+    private Dictionary<string, Dictionary<string, long>> PrunedDaily(DateTime now)
+    {
+        var cutoff = now.AddDays(-DailyRetentionDays).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var k in _daily.Keys.Where(k => string.CompareOrdinal(k, cutoff) < 0).ToList()) _daily.TryRemove(k, out _);
+        return _daily.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value.ToDictionary(x => x.Key, x => x.Value));
+    }
+
     private sealed class PersistShape
     {
         public List<StoredFile>? Files { get; set; }
         public List<UserEntry>? Users { get; set; }
+        public Dictionary<string, Dictionary<string, long>>? Daily { get; set; }
     }
 }

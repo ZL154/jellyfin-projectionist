@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Projectionist.Configuration;
 using Jellyfin.Plugin.Projectionist.Services;
@@ -148,27 +150,74 @@ public sealed class ProjectionistController : ControllerBase
         });
     }
 
-    /// <summary>Stream a preroll for in-browser preview. Filename comes from the list endpoint.</summary>
-    [HttpGet("Preview/{fileName}")]
-    [Produces("video/mp4")]
-    public ActionResult PreviewFile([FromRoute] string fileName)
+    // Per-process key for preview links. A <video> element can't send the
+    // Authorization header (Jellyfin 12 accepts nothing else), so the admin
+    // asks for a signed, short-lived link and the browser streams from it
+    // with ordinary range requests instead of downloading the whole clip
+    // into a blob first.
+    private static readonly byte[] PreviewKey = RandomNumberGenerator.GetBytes(32);
+    private static readonly TimeSpan PreviewLinkLifetime = TimeSpan.FromHours(4);
+
+    /// <summary>A signed link the admin page's video player can stream a preroll from.</summary>
+    [HttpGet("Preview/{fileName}/Link")]
+    public ActionResult<PreviewLink> GetPreviewLink([FromRoute] string fileName)
     {
-        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        var items = _discovery.Discover(cfg);
-        var match = items.FirstOrDefault(i => string.Equals(i.FileName, fileName, StringComparison.OrdinalIgnoreCase));
+        if (FindPreviewFile(fileName) is null) return NotFound();
+        var exp = DateTimeOffset.UtcNow.Add(PreviewLinkLifetime).ToUnixTimeSeconds();
+        return Ok(new PreviewLink
+        {
+            Path = "Plugins/Projectionist/PreviewStream/" + Uri.EscapeDataString(fileName),
+            Exp = exp,
+            Sig = SignPreview(fileName, exp),
+        });
+    }
+
+    /// <summary>Stream a preroll from a signed preview link.</summary>
+    [HttpGet("PreviewStream/{fileName}")]
+    [AllowAnonymous]
+    public ActionResult PreviewStream([FromRoute] string fileName, [FromQuery] long exp, [FromQuery] string? sig)
+    {
+        if (string.IsNullOrEmpty(sig) || exp < DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return NotFound();
+        var expected = Encoding.ASCII.GetBytes(SignPreview(fileName, exp));
+        var given = Encoding.ASCII.GetBytes(sig);
+        if (!CryptographicOperations.FixedTimeEquals(expected, given)) return NotFound();
+        return ServePreview(fileName);
+    }
+
+    /// <summary>Stream a preroll for in-browser preview (header auth). Filename comes from the list endpoint.</summary>
+    [HttpGet("Preview/{fileName}")]
+    public ActionResult PreviewFile([FromRoute] string fileName) => ServePreview(fileName);
+
+    private ActionResult ServePreview(string fileName)
+    {
+        var match = FindPreviewFile(fileName);
         if (match is null) return NotFound();
-        if (!System.IO.File.Exists(match.Path)) return NotFound();
-        var stream = System.IO.File.OpenRead(match.Path);
-        var ext = System.IO.Path.GetExtension(fileName).ToLowerInvariant();
+        var ext = System.IO.Path.GetExtension(match.FileName).ToLowerInvariant();
         var mime = ext switch
         {
             ".mp4" or ".m4v" => "video/mp4",
             ".webm" => "video/webm",
             ".mkv" => "video/x-matroska",
             ".mov" => "video/quicktime",
+            ".avi" => "video/x-msvideo",
             _ => "application/octet-stream",
         };
-        return File(stream, mime, enableRangeProcessing: true);
+        Response.Headers["Cache-Control"] = "private, max-age=3600";
+        return PhysicalFile(match.Path, mime, enableRangeProcessing: true);
+    }
+
+    private Models.PrerollItem? FindPreviewFile(string fileName)
+    {
+        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var match = _discovery.Discover(cfg)
+            .FirstOrDefault(i => string.Equals(i.FileName, fileName, StringComparison.OrdinalIgnoreCase));
+        return match is not null && System.IO.File.Exists(match.Path) ? match : null;
+    }
+
+    private static string SignPreview(string fileName, long exp)
+    {
+        var data = Encoding.UTF8.GetBytes(fileName.ToLowerInvariant() + "|" + exp.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return Convert.ToHexString(HMACSHA256.HashData(PreviewKey, data));
     }
 
     /// <summary>Get aggregated playback stats.</summary>
@@ -177,14 +226,42 @@ public sealed class ProjectionistController : ControllerBase
     {
         var snap = _stats.Snapshot();
         var users = _userManager.EnumerateAll().ToDictionary(u => u.Id, u => u.Username);
+        var cfg = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        // When each clip joined the folder, so a new clip can be compared by
+        // rate rather than by a lifetime total the old ones had months to build.
+        var added = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in _discovery.Discover(cfg))
+        {
+            if (!added.TryGetValue(d.FileName, out var t) || d.LastModifiedUtc < t) added[d.FileName] = d.LastModifiedUtc;
+        }
+        var now = DateTime.UtcNow;
+        var poolSize = Math.Max(1, added.Count);
         return Ok(new StatsResponse
         {
             TotalPlays = snap.TotalPlays,
-            Files = snap.Files.Select(f => new StatsFileEntry
+            Files = snap.Files.Select(f =>
             {
-                FileName = f.FileName,
-                PlayCount = f.PlayCount,
-                LastPlayedUtc = f.LastPlayedUtc,
+                DateTime? addedUtc = added.TryGetValue(f.FileName, out var a) ? a : null;
+                double? perWeek = addedUtc is null
+                    ? null
+                    : Math.Round(f.PlayCount / Math.Max(1.0, (now - addedUtc.Value).TotalDays) * 7, 1);
+                StatsStore.Share? share = addedUtc is null ? null : _stats.ShareSince(f.FileName, addedUtc.Value);
+                return new StatsFileEntry
+                {
+                    FileName = f.FileName,
+                    PlayCount = f.PlayCount,
+                    LastPlayedUtc = f.LastPlayedUtc,
+                    SkipCount = f.SkipCount,
+                    AvgSkipSeconds = f.AvgSkipSeconds,
+                    SkipRate = f.SkipRate,
+                    AddedUtc = addedUtc,
+                    PlaysPerWeek = perWeek,
+                    SharePercent = share is { AllPlays: > 0 } sh ? Math.Round(100.0 * sh.FilePlays / sh.AllPlays, 1) : null,
+                    ShareFilePlays = share?.FilePlays,
+                    ShareAllPlays = share?.AllPlays,
+                    ShareSinceUtc = share?.FromDate,
+                    FairSharePercent = Math.Round(100.0 / poolSize, 1),
+                };
             }).ToList(),
             Users = snap.Users.Select(u => new StatsUserEntry
             {
@@ -418,6 +495,27 @@ public sealed class ProjectionistController : ControllerBase
         public string FileName { get; set; } = string.Empty;
         public long PlayCount { get; set; }
         public DateTime LastPlayedUtc { get; set; }
+        public long SkipCount { get; set; }
+        public double AvgSkipSeconds { get; set; }
+        public double SkipRate { get; set; }
+        /// <summary>When the clip appeared in the preroll folder (file time); null if it is gone.</summary>
+        public DateTime? AddedUtc { get; set; }
+        /// <summary>Plays per week since the clip was added.</summary>
+        public double? PlaysPerWeek { get; set; }
+        /// <summary>This clip's % of all prerolls played since it was added (from daily tracking); null until there's data.</summary>
+        public double? SharePercent { get; set; }
+        public long? ShareFilePlays { get; set; }
+        public long? ShareAllPlays { get; set; }
+        public DateTime? ShareSinceUtc { get; set; }
+        /// <summary>The share each clip would get if picks were perfectly even across the current folder.</summary>
+        public double FairSharePercent { get; set; }
+    }
+
+    public sealed class PreviewLink
+    {
+        public string Path { get; set; } = string.Empty;
+        public long Exp { get; set; }
+        public string Sig { get; set; } = string.Empty;
     }
 
     public sealed class StatsUserEntry

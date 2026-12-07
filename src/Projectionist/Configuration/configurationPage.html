@@ -1064,6 +1064,8 @@
         };
 
         function $(id) { return document.getElementById(id); }
+        // Async results can land after you've left the page; skip them then.
+        function setHtml(id, html) { var el = $(id); if (el) el.innerHTML = html; }
 
         // Case-insensitive property accessor — Jellyfin's plugin config endpoint
         // returns camelCase JSON but our C# class is PascalCase. Read either.
@@ -1263,7 +1265,7 @@
 
         function refreshStats() {
             api('Stats').then(function(s) {
-                if (!s) return;
+                if (!s || !$('pjt-stats-list')) return;
                 var total = pick(s, 'TotalPlays', 0);
                 var files = pick(s, 'Files', []) || [];
                 var users = pick(s, 'Users', []) || [];
@@ -1293,9 +1295,23 @@
                     var skipPct = (skipRate > 1 ? skipRate : skipRate * 100);
                     var avgSkipStr = (Number(avgSkipSec) || 0).toFixed(1) + 's';
                     var skipPctStr = skipPct.toFixed(1) + '%';
-                    html += '<div class="pjt-preroll-item" style="grid-template-columns:1fr auto auto auto auto auto;">'
+                    // Lifetime totals favour clips that have been in the folder
+                    // for months; the weekly rate since the clip was added is the
+                    // fair comparison for a new one.
+                    var perWeek = pick(f, 'PlaysPerWeek', null);
+                    var addedUtc = pick(f, 'AddedUtc', null);
+                    var sharePct = pick(f, 'SharePercent', null);
+                    var rateStr;
+                    if (sharePct != null) {
+                        rateStr = Number(sharePct).toFixed(1) + '% of plays since ' + new Date(pick(f, 'ShareSinceUtc', addedUtc)).toLocaleDateString()
+                                + ' (' + pick(f, 'ShareFilePlays', 0) + '/' + pick(f, 'ShareAllPlays', 0) + ', even = ' + Number(pick(f, 'FairSharePercent', 0)).toFixed(1) + '%)';
+                    } else {
+                        rateStr = perWeek == null ? '' : (Number(perWeek).toFixed(1) + '/week since ' + new Date(addedUtc).toLocaleDateString());
+                    }
+                    html += '<div class="pjt-preroll-item" style="grid-template-columns:1fr auto auto auto auto auto auto;">'
                           +   '<div class="pjt-preroll-name">' + escapeHtml(pick(f,'FileName','')) + '</div>'
                           +   '<div class="pjt-preroll-meta">' + pick(f,'PlayCount',0) + ' plays</div>'
+                          +   '<div class="pjt-preroll-meta" title="This clip\'s share of all preroll plays since it was added, next to what an even split would give. Lifetime totals favour clips that have been around longer.">' + escapeHtml(rateStr) + '</div>'
                           +   '<div class="pjt-preroll-meta">skips: ' + skipCount + '</div>'
                           +   '<div class="pjt-preroll-meta">avg skip: ' + avgSkipStr + '</div>'
                           +   '<div class="pjt-preroll-meta">skip rate: ' + skipPctStr + '</div>'
@@ -1329,52 +1345,51 @@
                     });
                     html += '</ul>';
                 }
-                $('pjt-validation-output').innerHTML = html;
+                setHtml('pjt-validation-output', html);
             }).catch(function() {
-                $('pjt-validation-output').innerHTML = '<div class="pjt-validation-bad">Could not run validation.</div>';
+                setHtml('pjt-validation-output', '<div class="pjt-validation-bad">Could not run validation.</div>');
             });
         }
 
-        var previewObjectUrl = null;
+        // Bumped on every open/close so a link that arrives after the modal
+        // was closed (or another clip was opened) never starts playing.
+        var previewGen = 0;
+
+        function previewOpen() {
+            var o = $('pjt-modal-overlay');
+            return !!o && o.classList.contains('pjt-show');
+        }
 
         function openPreview(fileName) {
-            var v = $('pjt-modal-video');
             closePreview();
+            var gen = ++previewGen;
+            var v = $('pjt-modal-video');
             $('pjt-modal-title').textContent = fileName;
             $('pjt-modal-overlay').classList.add('pjt-show');
 
-            var headers = {};
-            try {
-                if (typeof ApiClient.accessToken === 'function') {
-                    // Jellyfin 12 only accepts the Authorization header.
-                    headers['X-Emby-Token'] = ApiClient.accessToken();
-                    headers['Authorization'] = 'MediaBrowser Token="' + ApiClient.accessToken() + '"';
-                }
-            } catch (_) {}
-
-            fetch(ApiClient.getUrl('Plugins/Projectionist/Preview/' + encodeURIComponent(fileName)), { headers: headers })
-                .then(function(res) {
-                    if (!res.ok) throw new Error('preview failed');
-                    return res.blob();
-                })
-                .then(function(blob) {
-                    previewObjectUrl = URL.createObjectURL(blob);
-                    v.src = previewObjectUrl;
-                    try { v.play(); } catch (_) {}
-                })
-                .catch(function() { toast('Preview failed', true); });
+            // Stream straight from a signed link: playback starts after the
+            // first range request instead of after downloading the whole clip.
+            api('Preview/' + encodeURIComponent(fileName) + '/Link').then(function(link) {
+                if (gen !== previewGen || !previewOpen()) return;
+                v.src = ApiClient.getUrl(pick(link, 'Path', ''), { exp: pick(link, 'Exp', 0), sig: pick(link, 'Sig', '') });
+                var p = v.play();
+                if (p && p.catch) p.catch(function() {});
+            }).catch(function() {
+                if (gen === previewGen) toast('Preview failed', true);
+            });
         }
 
         function closePreview() {
+            previewGen++;
             var v = $('pjt-modal-video');
+            if (!v) return;
             try { v.pause(); } catch (_) {}
-            v.removeAttribute('src');
-            v.load();
-            if (previewObjectUrl) {
-                URL.revokeObjectURL(previewObjectUrl);
-                previewObjectUrl = null;
+            if (v.getAttribute('src')) {
+                v.removeAttribute('src');
+                try { v.load(); } catch (_) {}
             }
-            $('pjt-modal-overlay').classList.remove('pjt-show');
+            var o = $('pjt-modal-overlay');
+            if (o) o.classList.remove('pjt-show');
         }
 
         function loadConfig() {
@@ -2132,6 +2147,24 @@
         }
 
         var pageEl = document.querySelector('#ProjectionistConfigPage');
+        // Jellyfin keeps this page in the DOM after you navigate away, so a
+        // playing preview would keep going in the background. Stop it on
+        // every way out.
+        if (pageEl) {
+            pageEl.addEventListener('viewbeforehide', closePreview);
+            pageEl.addEventListener('pagebeforehide', closePreview);
+            pageEl.addEventListener('viewhide', closePreview);
+            pageEl.addEventListener('pagehide', closePreview);
+        }
+        window.addEventListener('hashchange', function() { if (previewOpen()) closePreview(); });
+        window.addEventListener('popstate', function() { if (previewOpen()) closePreview(); });
+        window.addEventListener('pagehide', closePreview);
+        document.addEventListener('visibilitychange', function() {
+            if (document.hidden) { var v = $('pjt-modal-video'); if (v) try { v.pause(); } catch (_) {} }
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && previewOpen()) closePreview();
+        });
         if (pageEl) pageEl.addEventListener('pageshow', function() {
             fetchUsers(); loadConfig(); refreshLibraryStatus(); refreshStats(); runValidation();
         });

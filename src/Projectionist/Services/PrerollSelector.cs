@@ -13,7 +13,10 @@ namespace Jellyfin.Plugin.Projectionist.Services;
 /// </summary>
 public sealed class PrerollSelector
 {
-    private static int _sequentialCursor;
+    // Cursors start at a random spot: they live in memory, so starting at 0
+    // after every server restart kept replaying the first files in the list
+    // and starving the ones at the end.
+    private static int _sequentialCursor = Random.Shared.Next(1 << 16);
     private static readonly object _cursorLock = new();
     // Per-rotation-group cursor for EqualRotation mode
     private static readonly Dictionary<string, int> _equalCursors = new(StringComparer.Ordinal);
@@ -183,7 +186,7 @@ public sealed class PrerollSelector
             for (var i = 0; i < count; i++)
             {
                 result.Add(pool[_sequentialCursor % pool.Count]);
-                _sequentialCursor++;
+                _sequentialCursor = (_sequentialCursor + 1) & int.MaxValue;
             }
         }
         return result;
@@ -202,9 +205,14 @@ public sealed class PrerollSelector
                 var recencyFactor = ageDays < 7 ? 2.0 : Math.Max(1.0, 30.0 / ageDays);
                 w *= recencyFactor;
             }
-            return (item: p, weight: w * (0.5 + Random.Shared.NextDouble()));
+            // Efraimidis-Spirakis: key = ln(U) / w, keep the largest. Each
+            // pick's chance is proportional to its weight. The old
+            // w * (0.5 + U) key let a 2x clip win ~94% of the time and a
+            // 3x clip shut everything else out.
+            var u = 1.0 - Random.Shared.NextDouble(); // (0, 1]
+            return (item: p, key: Math.Log(u) / w);
         })
-        .OrderByDescending(x => x.weight)
+        .OrderByDescending(x => x.key)
         .Take(count)
         .Select(x => x.item)
         .ToList();
@@ -219,7 +227,10 @@ public sealed class PrerollSelector
         var result = new List<PrerollItem>(count);
         lock (_equalCursors)
         {
-            _equalCursors.TryGetValue(key, out var cursor);
+            if (!_equalCursors.TryGetValue(key, out var cursor))
+            {
+                cursor = Random.Shared.Next(sorted.Count);
+            }
             for (var i = 0; i < count; i++)
             {
                 result.Add(sorted[cursor % sorted.Count]);

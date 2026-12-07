@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/Jellyfin-10.11%20%7C%2012-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
   <img src="https://img.shields.io/badge/Type-Plugin-E50914?style=for-the-badge&labelColor=000000&color=E50914" />
   <img src="https://img.shields.io/badge/System-Prerolls-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
-  <img src="https://img.shields.io/badge/Version-1.3.0-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
+  <img src="https://img.shields.io/badge/Version-1.3.1-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
   <img src="https://img.shields.io/badge/License-MIT-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
 </p>
 
@@ -53,7 +53,7 @@ A Jellyfin plugin that plays preroll videos before movies **and** TV episodes. F
 - 📺 **Episodes too.** A bundled web-client patch is injected into Jellyfin's `index.html` (via Projectionist's own ASP.NET middleware — no extra plugin required for standard installs) and hooks the playback manager so episodes also fetch intros, which the vanilla web client refuses to do.
 - 🧠 **Smart selection.** Cooldown so you don't see the same intro on every rewatch. Maturity gating so your edgy ident doesn't play before *Bluey*. Skip-on-resume. First-of-binge for TV. Per-user rules.
 - 🎃 **Seasonal / scheduled prerolls.** Drop a `halloween.mp4` and a `xmas.mp4` next to your default — they auto-trigger on the right dates.
-- 📊 **Stats.** Per-file + per-user playback counters with a live dashboard.
+- 📊 **Stats.** Per-file + per-user playback counters with a live dashboard, including each clip's share of plays since you added it, so a new preroll can be compared fairly with old ones.
 - 🎨 **Custom dark admin UI.** 
 
 ---
@@ -78,7 +78,7 @@ A Jellyfin plugin that plays preroll videos before movies **and** TV episodes. F
 |------|-----------|
 | **Random** | Uniform random pick (default) |
 | **Sequential** | Round-robin across the pool |
-| **Weighted** | Honour `weight` field from sidecar metadata |
+| **Weighted** | Picks in proportion to the `weight` field from sidecar metadata: a clip with weight 2 plays about twice as often as one with weight 1 |
 | **Equal Rotation** | Strict per-rule fairness — every file plays equally often |
 | **Recency Boost** | Newly-added files get 2× weight for their first week |
 
@@ -109,10 +109,15 @@ A Jellyfin plugin that plays preroll videos before movies **and** TV episodes. F
 ### 📊 Stats
 
 - Per-file playback counts + last-played timestamps
+- **Share since added:** each clip's percentage of all preroll plays since it appeared in the folder, next to the even share (100% / number of clips). Lifetime totals favour clips that have been around for months, so this is the number to look at when a new preroll seems to play less. It's counted from v1.3.1 onwards
 - Per-user playback counts
 - Skip rate + average seconds-before-skip per preroll
 - Persisted to `<jellyfin>/data/plugins/configurations/Projectionist.stats.json` so it survives restarts
 - Reset button
+
+### ▶️ Preview
+
+- Every clip in the admin page has a **Preview** button. The clip streams straight into the player (seeking works), and stops when you close it, press Esc or leave the page
 
 ### ✅ Validation
 
@@ -188,13 +193,13 @@ Then:
 
    | Your Jellyfin | Download |
    |---------------|----------|
-   | 12.x | [`projectionist_1.3.0.1.zip`](https://github.com/ZL154/jellyfin-projectionist/releases/latest/download/projectionist_1.3.0.1.zip) |
-   | 10.11.x | [`projectionist_1.3.0.0.zip`](https://github.com/ZL154/jellyfin-projectionist/releases/latest/download/projectionist_1.3.0.0.zip) |
+   | 12.x | [`projectionist_1.3.1.1.zip`](https://github.com/ZL154/jellyfin-projectionist/releases/latest/download/projectionist_1.3.1.1.zip) |
+   | 10.11.x | [`projectionist_1.3.1.0.zip`](https://github.com/ZL154/jellyfin-projectionist/releases/latest/download/projectionist_1.3.1.0.zip) |
 
    Jellyfin won't load the wrong one, so check your version under **Dashboard → About** first.
 2. Extract it into your Jellyfin plugins directory. The zip already contains the folder, so you end up with:
-   - **Docker:** `<config-volume>/plugins/Projectionist_1.3.0.0/` (or `_1.3.0.1/`)
-   - **Bare metal:** `<jellyfin-data>/plugins/Projectionist_1.3.0.0/` (or `_1.3.0.1/`)
+   - **Docker:** `<config-volume>/plugins/Projectionist_1.3.1.0/` (or `_1.3.1.1/`)
+   - **Bare metal:** `<jellyfin-data>/plugins/Projectionist_1.3.1.0/` (or `_1.3.1.1/`)
 
    Remove any older `Projectionist_*` folder so only one version is loaded.
 3. Restart Jellyfin.
@@ -408,6 +413,16 @@ Fixed in v1.3.0 (it was part of the never-published v1.2.0). Update.
 ### The "Projectionist Prerolls" library is showing in my home view.
 
 Click "Set up library" in plugin settings to re-apply the per-user hide. Some Jellyfin upgrades reset user preferences; HideOnStartupService re-applies the hide ~8 seconds after plugin load. Hard-refresh the web client to see it.
+
+### A preroll I added recently hardly ever plays.
+
+Check its **share since added** on the Stats card rather than the play count. Lifetime counts keep growing for clips that have been in the folder longer, and if your server got quieter since you added the new one, it will look far behind even when it's getting its fair share. In Random mode every clip has the same chance; v1.3.1 was tested with 2,000 picks across 8 clips, and each got between 11.5% and 13.8%.
+
+If one clip really is under its even share, check its sidecar metadata: a `rating` above the feature's rating (with maturity gating on), a `schedule`, a lower `weight` in Weighted mode, or library-rule tags can all keep it out.
+
+### Prerolls take a few seconds to start for people watching outside my network.
+
+That's usually Jellyfin's **Internet streaming bitrate limit** (Dashboard → Playback → Streaming). Any preroll above the limit gets transcoded before it plays, which adds a few seconds of black screen to a clip that's only a few seconds long. Encode prerolls below the limit (for example 1080p at 6-7 Mbps for an 8 Mbps limit) and they'll play directly.
 
 ### Does this interfere with Intro Skipper or similar?
 
